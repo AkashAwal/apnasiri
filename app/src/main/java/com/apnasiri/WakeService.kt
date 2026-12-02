@@ -17,6 +17,7 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.util.Log
 import android.widget.Toast
 import org.json.JSONObject
 import org.vosk.Model
@@ -28,8 +29,8 @@ import java.io.IOException
 import kotlin.concurrent.thread
 
 /**
- * Foreground service. Listens offline for "hey man" using Vosk constrained to that phrase,
- * then hands the mic to Android's SpeechRecognizer to hear the actual command.
+ * Foreground service. Listens offline for "hey man" (Vosk, restricted to that phrase), then hears the command with
+ * Android's speech recognizer. Short questions (confirm the place, pick a vehicle) are spoken aloud.
  */
 class WakeService : Service() {
     companion object {
@@ -37,9 +38,10 @@ class WakeService : Service() {
         const val ACTION_STATUS = "com.apnasiri.STATUS"
         const val ACTION_SIMULATE = "com.apnasiri.SIMULATE"
         const val EXTRA_TEXT = "text"
+        const val EXTRA_REPLIES = "replies"
         private const val CHANNEL = "wake"
         private const val NOTIF_ID = 1
-        private const val WAKE_PHRASE = "hey man"
+        private const val TAG = "ApnaSiri"
         @Volatile var running = false
     }
 
@@ -47,24 +49,38 @@ class WakeService : Service() {
     private var model: Model? = null
     private var vosk: SpeechService? = null
     private var recognizer: SpeechRecognizer? = null
-    private val profile by lazy { Profile.load(this) }
-    private val actions by lazy { Actions(this, profile) }
-    private val bar by lazy { ListeningBar(this) }
+    private lateinit var profile: Profile
+    private lateinit var actions: Actions
+    private lateinit var music: Music
+
+    /** Re-reads your settings (including a Spotify client ID saved in the app) so changes apply without restarting. */
+    private fun refreshProfile() {
+        profile = Profile.load(this); actions = Actions(this, profile); music = Music(this, profile)
+    }
+
+    override fun onCreate() { super.onCreate(); refreshProfile() }
+    private val bar by lazy { ListeningBar(this).also { it.onDismiss = { cancelSession() } } }
+    private val speaker by lazy { Speaker(this) }
     private var stopped = false
+    private var epoch = 0 // bumped on every cancel so late callbacks from the cancelled conversation are ignored
+    private val scripted = ArrayDeque<String>() // test hook: pre-recorded answers instead of listening
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) { shutdown(); return START_NOT_STICKY }
         if (intent?.action == ACTION_SIMULATE) {
-            // Developer hook: pretend the command was heard (used for testing without speaking)
+            // Developer hook: pretend a command was heard (and optionally answers to follow-up questions).
             val text = intent.getStringExtra(EXTRA_TEXT).orEmpty()
+            scripted.clear()
+            intent.getStringExtra(EXTRA_REPLIES)?.split("|")?.filter { it.isNotBlank() }?.let { scripted.addAll(it) }
             if (running) { bar.show("Listening…", true); main.postDelayed({ handleHeard(listOf(text)) }, 1200) }
             return START_STICKY
         }
         if (running) return START_STICKY
         running = true
         startForegroundCompat("Starting…")
+        speaker // start the text-to-speech engine now so the first reply isn't delayed
         thread(name = "model-load") {
             try {
                 val m = Model(prepareModel().absolutePath)
@@ -82,21 +98,18 @@ class WakeService : Service() {
         val m = model ?: return
         setStatus("Say \"Hey Man\"")
         try {
-            val rec = Recognizer(m, 16000f, "[\"$WAKE_PHRASE\", \"[unk]\"]")
+            val rec = Recognizer(m, 16000f, "[\"hey man\", \"[unk]\"]").also { it.setWords(true) }
             vosk = SpeechService(rec, 16000f).also { svc ->
                 svc.startListening(object : VoskListener {
                     private var fired = false
-                    private fun check(json: String, key: String) {
-                        if (fired) return
-                        if (JSONObject(json).optString(key).contains(WAKE_PHRASE)) {
-                            fired = true
-                            onWake()
-                        }
+                    override fun onPartialResult(h: String) {}
+                    override fun onResult(h: String) {
+                        if (fired || !isWakeWord(h)) return
+                        fired = true
+                        onWake()
                     }
-                    override fun onPartialResult(h: String) = check(h, "partial")
-                    override fun onResult(h: String) = check(h, "text")
                     override fun onFinalResult(h: String) {}
-                    override fun onError(e: Exception) { toast("Mic error: ${e.message}"); main.postDelayed({ restartWake() }, 2000) }
+                    override fun onError(e: Exception) { toast("Mic error: ${e.message}"); stopVosk(); main.postDelayed({ restartWake() }, 2000) }
                     override fun onTimeout() {}
                 })
             }
@@ -105,34 +118,78 @@ class WakeService : Service() {
         }
     }
 
+    /**
+     * Strict check so TV, videos and other people don't wake it:
+     *  - the whole utterance must be exactly "hey man" (the same words inside a sentence are ignored),
+     *  - it must be short, and both words must be recognised with enough confidence
+     *    (higher bar while something is playing audio).
+     */
+    private fun isWakeWord(json: String): Boolean {
+        val j = try { JSONObject(json) } catch (e: Exception) { return false }
+        val text = j.optString("text").trim()
+        if (text.isEmpty()) return false
+        val words = j.optJSONArray("result")
+        var minConf = 1.0
+        var span = 0.0
+        if (words != null && words.length() > 0) {
+            for (i in 0 until words.length()) minConf = minOf(minConf, words.getJSONObject(i).optDouble("conf", 1.0))
+            span = words.getJSONObject(words.length() - 1).optDouble("end") - words.getJSONObject(0).optDouble("start")
+        }
+        val playing = getSystemService(AudioManager::class.java).isMusicActive
+        val need = if (playing) profile.wakeConfidence + 0.2 else profile.wakeConfidence
+        val ok = text == "hey man" && minConf >= need && span <= 1.8
+        if (text.contains("hey man")) Log.i(TAG, "wake candidate text='$text' conf=$minConf span=$span playing=$playing need=$need -> $ok")
+        return ok
+    }
+
     private fun stopVosk() { vosk?.stop(); vosk?.shutdown(); vosk = null }
-    private fun restartWake() { if (!stopped) { stopVosk(); listenForWake() } }
+    private fun restartWake() { if (!stopped && vosk == null) listenForWake() }
+
+    /** You tapped the screen (or said "nothing"): drop whatever is happening and go back to waiting for "Hey Man". */
+    private fun cancelSession() {
+        epoch++
+        Log.i(TAG, "cancelled")
+        scripted.clear(); speaker.stop()
+        recognizer?.destroy(); recognizer = null
+        bar.remove(); setStatus("Say \"Hey Man\"")
+        restartWake()
+    }
 
     private fun onWake() {
         stopVosk() // release the mic for the command recognizer
-        // Short beep so you know it heard you
         runCatching { ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80).startTone(ToneGenerator.TONE_PROP_BEEP, 120) }
-        bar.show("Listening…", true)
-        main.postDelayed({ listenForCommand() }, 250)
+        listen(null) { handleHeard(it) }
     }
 
-    // --- Command -------------------------------------------------------------------------
+    // --- Listening and speaking helpers --------------------------------------------------
 
-    private fun listenForCommand() {
+    /** Optionally asks [prompt] aloud, then listens once. [onResult] gets the recognizer's alternatives (empty = heard nothing). */
+    private fun listen(prompt: String?, onResult: (List<String>) -> Unit) {
         if (stopped) return
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            bar.show("Speech recognition unavailable", false, 2500); restartWake(); return
+        val e = epoch
+        val cb: (List<String>) -> Unit = { r -> if (e == epoch) onResult(r) }
+        if (prompt != null) Log.i(TAG, "ask: $prompt")
+        bar.show(prompt ?: "Listening…", prompt == null)
+        val go = {
+            bar.show("Listening…", true)
+            val scriptedReply = scripted.removeFirstOrNull()
+            if (scriptedReply != null) main.postDelayed({ cb(listOf(scriptedReply)) }, 600)
+            else main.postDelayed({ if (e == epoch) startRecognizer(cb) }, 250)
         }
+        if (prompt != null) speaker.say(prompt) { if (e == epoch) go() } else go()
+    }
+
+    private fun startRecognizer(onResult: (List<String>) -> Unit) {
+        if (stopped) return
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) { finish("Speech recognition unavailable"); return }
         setStatus("Listening…")
         recognizer?.destroy()
         recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
             setRecognitionListener(object : RecognitionListener {
                 override fun onResults(results: Bundle?) {
-                    handleHeard(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty())
+                    onResult(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty())
                 }
-                override fun onError(error: Int) {
-                    bar.show("Didn't catch that", false, 1500); restartWake()
-                }
+                override fun onError(error: Int) { onResult(emptyList()) }
                 override fun onReadyForSpeech(p: Bundle?) {}
                 override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rmsdB: Float) {}
@@ -149,14 +206,122 @@ class WakeService : Service() {
         }
     }
 
-    /** Tries every alternative the recognizer offered; the first one we understand wins. */
-    private fun handleHeard(candidates: List<String>) {
-        val cmd = candidates.map { CommandParser.parse(it, profile) }.firstOrNull { it !is Command.Unknown }
-            ?: Command.Unknown(candidates.firstOrNull() ?: "")
-        val msg = actions.run(cmd)
-        android.util.Log.i("ApnaSiri", "heard=$candidates cmd=$cmd -> $msg")
-        bar.show(msg, false, 2500); setStatus(msg)
-        main.postDelayed({ restartWake() }, 1500)
+    /** Shows the result, says it aloud (if enabled), and goes back to waiting for "Hey Man". */
+    private fun finish(msg: String, speak: Boolean = true) {
+        Log.i(TAG, "result: $msg")
+        bar.show(msg, false, 3000); setStatus(msg)
+        if (speak && profile.speakResults) speaker.say(msg) { main.postDelayed({ restartWake() }, 300) }
+        else main.postDelayed({ restartWake() }, 1500)
+    }
+
+    private fun background(block: () -> String) {
+        val e = epoch
+        thread {
+            val msg = try { block() } catch (ex: Exception) { Log.e(TAG, "action failed", ex); "Something went wrong" }
+            main.post { if (e == epoch) finish(msg) }
+        }
+    }
+
+    private fun askYesNo(prompt: String, onYes: () -> Unit, onNo: () -> Unit, tries: Int = 0) {
+        listen(prompt) { c ->
+            when (Replies.yesNo(c)) {
+                Replies.YesNo.YES -> onYes()
+                Replies.YesNo.NO -> onNo()
+                Replies.YesNo.UNSURE -> if (tries < 1) askYesNo("Sorry, yes or no?", onYes, onNo, tries + 1) else finish("Cancelled")
+            }
+        }
+    }
+
+    // --- Understanding what was said -----------------------------------------------------
+
+    private fun handleHeard(heard: List<String>, retried: Boolean = false) {
+        refreshProfile()
+        val parsed = heard.map { CommandParser.parse(it, profile) }
+        val cmd = parsed.firstOrNull { it !is Command.Unknown } ?: Command.Unknown(heard.firstOrNull().orEmpty())
+        Log.i(TAG, "heard=$heard cmd=$cmd")
+        when (cmd) {
+            Command.Cancel -> finish("Okay", speak = false)
+            is Command.Directions -> navFlow(parsed.filterIsInstance<Command.Directions>(), 0)
+            is Command.Call -> callFlow(cmd)
+            is Command.PlaySong, is Command.Media, is Command.Volume -> background { music.run(cmd) }
+            is Command.Unknown -> when {
+                cmd.heard.isBlank() -> finish("I didn't hear anything", speak = false)
+                !retried -> listen("Sorry, say that again?") { handleHeard(it, true) }
+                else -> finish("Sorry, I didn't understand")
+            }
+            else -> { val msg = actions.run(cmd); finish(msg) }
+        }
+    }
+
+    // --- Directions: confirm the place, ask the vehicle, then go ---------------------------
+
+    private fun navFlow(options: List<Command.Directions>, attempt: Int) {
+        val names = options.map { it.place }.distinct()
+        val said = options.firstNotNullOfOrNull { it.mode }
+        val saved = names.firstNotNullOfOrNull { n -> profile.places[n.trim().lowercase()]?.let { n to it } }
+        if (saved != null) { // a place you defined yourself needs no confirmation
+            chooseVehicle(said) { mode -> finish(actions.navigate(null, null, saved.second, mode, saved.first)) }
+            return
+        }
+        bar.show("Finding ${names.first()}…", true)
+        val e = epoch
+        thread {
+            val place = Places.find(this, names)
+            main.post {
+                if (e != epoch) return@post
+                if (place == null) {
+                    askYesNo("I couldn't find ${names.first()} on the map. Navigate there anyway?",
+                        onYes = { chooseVehicle(said) { m -> finish(actions.navigate(null, null, names.first(), m, names.first())) } },
+                        onNo = { askPlaceAgain(attempt) })
+                } else {
+                    askYesNo("Navigate to ${place.spoken}?",
+                        onYes = { chooseVehicle(said) { m -> finish(actions.navigate(place.lat, place.lng, place.spoken, m, place.spoken)) } },
+                        onNo = { askPlaceAgain(attempt) })
+                }
+            }
+        }
+    }
+
+    private fun askPlaceAgain(attempt: Int) {
+        if (attempt >= 1) { finish("Okay, cancelled"); return }
+        listen("Okay, which place?") { heard ->
+            if (heard.isEmpty() || Replies.cancelled(heard)) finish("Cancelled")
+            else navFlow(heard.map { h ->
+                CommandParser.parse(h, profile).let { c -> if (c is Command.Directions) c else Command.Directions(h.trim()) }
+            }, attempt + 1)
+        }
+    }
+
+    private fun chooseVehicle(said: Char?, tries: Int = 0, then: (Char) -> Unit) {
+        if (said != null) { then(said); return }
+        listen("Car, two-wheeler, bicycle, or walking?") { heard ->
+            val mode = Replies.vehicle(heard)
+            when {
+                mode != null -> then(mode)
+                Replies.cancelled(heard) -> finish("Cancelled")
+                tries < 1 -> chooseVehicle(null, tries + 1, then)
+                else -> finish("Cancelled")
+            }
+        }
+    }
+
+    // --- Calling someone: double-check when the name wasn't an exact match ------------------
+
+    private fun callFlow(cmd: Command.Call) {
+        bar.show("Looking for ${cmd.who}…", true)
+        val e = epoch
+        thread {
+            val target = actions.callTarget(cmd.who)
+            main.post {
+                if (e != epoch) return@post
+                when (target) {
+                    is CallTarget.Problem -> finish(target.msg)
+                    is CallTarget.Dial ->
+                        if (!target.confirm) finish(actions.placeCall(target))
+                        else askYesNo("Call ${target.label}?", onYes = { finish(actions.placeCall(target)) }, onNo = { finish("Cancelled") })
+                }
+            }
+        }
     }
 
     // --- Model files ---------------------------------------------------------------------
@@ -217,6 +382,7 @@ class WakeService : Service() {
     private fun shutdown() {
         stopped = true; running = false
         bar.remove(); stopVosk(); recognizer?.destroy(); recognizer = null
+        speaker.shutdown()
         model?.close(); model = null
         sendBroadcast(Intent(ACTION_STATUS).setPackage(packageName).putExtra(EXTRA_TEXT, "Stopped"))
         stopForeground(STOP_FOREGROUND_REMOVE)

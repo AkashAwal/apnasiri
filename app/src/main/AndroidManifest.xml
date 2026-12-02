@@ -13,9 +13,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
-    <!-- No INTERNET permission on purpose: the app itself has no network access. -->
+    <!-- Only used to talk to Spotify's official API (play/pause/search). Nothing else uses the network. -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
-    <!-- Android 11+ package visibility: needed to list/launch other apps and use the recognizer -->
+    <!-- Android 11+ package visibility: needed to list/launch other apps and use speech services -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
@@ -24,7 +25,11 @@
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
         <package android:name="com.google.android.apps.maps" />
+        <package android:name="com.spotify.music" />
     </queries>
 
     <application
@@ -32,10 +37,18 @@
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Spotify sends you back here after login -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="com.apnasiri" android:host="spotify-callback" />
             </intent-filter>
         </activity>
 

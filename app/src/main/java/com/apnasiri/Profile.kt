@@ -7,8 +7,11 @@ import org.json.JSONObject
  * Your personal settings, read from assets/profile.json:
  *  - apps:    spoken name -> app label or package name ("insta" -> "com.instagram.android")
  *  - places:  spoken name -> address ("home" -> "12 MG Road, Pune")
- *  - musicApp: package that should play songs, so Android doesn't show a chooser
+ *  - contacts: spoken name -> exact contact name or a number
+ *  - musicApp: package used when Spotify isn't connected
  *  - phrases: exact spoken phrase -> canonical command ("take me home" -> "directions to home")
+ *  - spotifyClientId: from developer.spotify.com, enables real playback
+ *  - speakResults: speak short confirmations aloud
  */
 class Profile(
     val apps: Map<String, String>,
@@ -16,6 +19,10 @@ class Profile(
     val musicApp: String,
     val phrases: Map<String, String>,
     val contacts: Map<String, String> = emptyMap(),
+    val spotifyClientId: String = "",
+    val speakResults: Boolean = true,
+    /** How sure the wake-word listener must be (0 to 1). Raise it if videos/people still wake it, lower it if "Hey Man" is missed. */
+    val wakeConfidence: Double = 0.6,
 ) {
     /** Rewrites a heard phrase using your custom phrases. */
     fun normalize(text: String): String =
@@ -30,6 +37,10 @@ class Profile(
                 json.optString("musicApp"),
                 map(json.optJSONObject("phrases")),
                 map(json.optJSONObject("contacts")),
+                json.optString("spotifyClientId").trim()
+                    .ifBlank { ctx.getSharedPreferences("settings", Context.MODE_PRIVATE).getString("spotifyClientId", "")?.trim().orEmpty() },
+                json.optBoolean("speakResults", true),
+                json.optDouble("wakeConfidence", 0.6),
             )
         } catch (e: Exception) {
             Profile(emptyMap(), emptyMap(), "", emptyMap())

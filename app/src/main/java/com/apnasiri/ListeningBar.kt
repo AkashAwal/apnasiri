@@ -11,6 +11,7 @@ import android.provider.Settings
 import android.view.ContextThemeWrapper
 import android.view.Gravity
 import android.view.View
+import android.view.MotionEvent
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.LinearLayout
@@ -29,6 +30,9 @@ class ListeningBar(private val service: Context) {
     private var label: TextView? = null
     private var progress: ProgressBar? = null
     private val hideRunnable = Runnable { remove() }
+
+    /** Called when you tap the bar or anywhere else on the screen. Touches elsewhere still reach the app underneath. */
+    var onDismiss: (() -> Unit)? = null
 
     /** busy = show the moving progress line; autoHideMs = 0 keeps it until changed or removed. */
     fun show(text: String, busy: Boolean, autoHideMs: Long = 0) {
@@ -64,11 +68,15 @@ class ListeningBar(private val service: Context) {
             setPadding(px(22), px(12), px(22), px(12))
             background = GradientDrawable().apply { setColor(0xEB202124.toInt()); cornerRadius = px(22).toFloat() }
             addView(tv); addView(bar)
+            setOnTouchListener { _, e ->
+                if (e.actionMasked == MotionEvent.ACTION_OUTSIDE || e.actionMasked == MotionEvent.ACTION_DOWN) { onDismiss?.invoke(); true } else false
+            }
         }
         val lp = WindowManager.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; y = px(56) }
         return try {

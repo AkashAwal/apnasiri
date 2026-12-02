@@ -22,6 +22,9 @@
     "_help": "Optional: spoken name -> exact contact name (or a phone number). Example: \"mom\": \"Mummy\""
   },
   "musicApp": "com.spotify.music",
+  "spotifyClientId": "",
+  "speakResults": true,
+  "wakeConfidence": 0.6,
   "phrases": {
     "take me home": "directions to home"
   }
