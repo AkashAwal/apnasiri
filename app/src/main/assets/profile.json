@@ -1,0 +1,28 @@
+{
+  "_help": "Edit this file to make the assistant yours. Empty values are ignored. Rebuild the app after editing. 'apps' values are a package name or part of the app's name on your phone.",
+  "apps": {
+    "instagram": "com.instagram.android",
+    "insta": "com.instagram.android",
+    "whatsapp": "com.whatsapp",
+    "whats app": "com.whatsapp",
+    "camera": "camera",
+    "spotify": "com.spotify.music",
+    "phone": "phone",
+    "kotak811": "811",
+    "kotak 811": "811",
+    "kotak eight eleven": "811",
+    "kotak 8 11": "811",
+    "811": "811"
+  },
+  "places": {
+    "home": "",
+    "office": ""
+  },
+  "contacts": {
+    "_help": "Optional: spoken name -> exact contact name (or a phone number). Example: \"mom\": \"Mummy\""
+  },
+  "musicApp": "com.spotify.music",
+  "phrases": {
+    "take me home": "directions to home"
+  }
+}
